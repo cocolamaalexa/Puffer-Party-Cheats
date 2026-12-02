@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Puffer Party Cheat (Krillion)
-// @namespace    https://venice.ai/
+// @namespace    Cocolamaalexa
 // @version      2.1.0
 // @description  Auto-fetches rare, valid answers for the live Puffer Party category, with multi-model consensus, constraint filtering, and cleaner controls.
-// @author       Venice
+// @author       Cocolamaalexa
 // @match        https://krillion.io/*
 // @match        https://party.krillion.io/*
 // @run-at       document-start
