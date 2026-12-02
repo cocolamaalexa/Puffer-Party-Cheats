@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Puffer Party Cheat (Krillion)
-// @namespace    Cocolamaalexa
+// @namespace    https://venice.ai/
 // @version      2.1.0
 // @description  Auto-fetches rare, valid answers for the live Puffer Party category, with multi-model consensus, constraint filtering, and cleaner controls.
-// @author       Cocolamaalexa
+// @author cocolamaalexa
 // @match        https://krillion.io/*
 // @match        https://party.krillion.io/*
 // @run-at       document-start
@@ -407,6 +407,7 @@
     aiPing: null,
     aiTried: new Map(),
     _fastTried: new Map(),
+    _aiFailStreak: new Map(),
     models: [],
     filledRound: null,
     submittedRound: null,
@@ -1372,30 +1373,42 @@
     }
   }
 
-  function maybeAI(force) {
-    if (!state.question) return;
-    if (!prefs.aiFallback || !listAllPairs().length) return;
-    const k = norm(state.question);
-    const last = state.aiTried.get(k);
-    if (!force && last && Date.now() - last < 24 * 3600 * 1000) return;
-    state.aiTried.set(k, Date.now());
-    state.matchKind = 'ai…';
-    render();
+function maybeAI(force) {
+if (!state.question) return;
+if (!prefs.aiFallback || !listAllPairs().length) return;
+const k = norm(state.question);
+const last = state.aiTried.get(k);
+const turbo = !!force || !!state._aiFailStreak.get(k);
+if (!turbo && last && Date.now() - last < 24 * 3600 * 1000) return;
+state.aiTried.set(k, Date.now());
+state.matchKind = 'ai…';
+render();
 
-    // Fast lane first — show a few answers within 6 seconds.
-    aiFastLane(state.question).then(rows => {
-      if (rows && rows.length) {
-        ingestFlat(state.question, rows);
-        saveIndex();
-        loadQuestion(false);   // refresh list immediately
-      }
-      // Background full sweep continues regardless.
-      return aiAnswers(state.question).then(n => {
-        if (n) loadQuestion(false);
-        else if (!rows || !rows.length) { state.matchKind = 'none'; render(); }
-      });
-    });
-  }
+aiFastLane(state.question).then(rows => {
+if (rows && rows.length) {
+ingestFlat(state.question, rows, 'ai');
+saveIndex();
+loadQuestion(false);
+}
+return aiAnswers(state.question).then(n => {
+if (n) {
+state._aiFailStreak.delete(k);
+loadQuestion(false);
+} else if (!rows || !rows.length) {
+state.matchKind = 'none';
+if (prefs.aiTurbo) {
+const fails = (state._aiFailStreak.get(k) || 0) + 1;
+state._aiFailStreak.set(k, fails);
+if (fails <= 4) {
+log('ai turbo · retry ' + fails + '/4 · ' + state.question);
+setTimeout(() => maybeAI(true), 1500);
+} else { log('ai turbo gave up after 4 attempts'); render(); }
+} else { render(); }
+}
+});
+});
+}
+
 
   function adopt(key) {
     const entry = index.get(key);
@@ -1450,9 +1463,18 @@
       const k = norm(row.a);
       if (seen.has(k)) continue;
       seen.add(k);
-      out.push({ text: row.a, score: row.s, used: state.used.has(k) });
+      out.push({
+        text: row.a,
+        score: row.s,
+        used: state.used.has(k),
+        source: row.source || 'db'
+      });
     }
-    out.sort((a, b) => b.score - a.score || a.text.localeCompare(b.text));
+    // AI answers rank slightly above DB answers at the same score so they
+    // don't get buried by the curated index when the model is current.
+    out.sort((a, b) => (b.source === 'ai' ? 1 : 0) - (a.source === 'ai' ? 1 : 0) ||
+                       b.score - a.score ||
+                       a.text.localeCompare(b.text));
     return out;
   }
 
@@ -1549,18 +1571,32 @@
     return scored.sort((a, b) => b.s - a.s || a.top - b.top);
   }
 
+  function nativeValueSetter(el) {
+    const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    try { return Object.getOwnPropertyDescriptor(proto, 'value')?.set; }
+    catch { return null; }
+  }
+
+  // Set the value using React/Vue-safe native setter, then dispatch both an
+  // `Event('input')` and an `InputEvent('input', {inputType:'insertText'})`
+  // so framework listeners that look for either pattern see the change.
   function setValue(el, text) {
     try { el.focus({ preventScroll: true }); } catch { el.focus(); }
-    const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    let setter;
-    try { setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set; } catch { /* */ }
+    const setter = nativeValueSetter(el);
     if (setter) setter.call(el, text);
     else el.value = text;
+    try {
+      el.dispatchEvent(new InputEvent('input', { inputType: 'insertText', data: text, bubbles: true, cancelable: true }));
+    } catch { /* older engines */ }
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
     return el.value === text;
   }
 
+  // Press Enter by every mechanism we know: keyboard events on the input,
+  // on the document, on the form, then `requestSubmit()` and finally a
+  // best-effort click on the closest visible submit button. Returns true
+  // if we found a button to click (so the caller can log it).
   function pressEnter(el) {
     for (const type of ['keydown', 'keypress', 'keyup']) {
       const ev = new KeyboardEvent(type, {
@@ -1569,29 +1605,95 @@
       });
       el.dispatchEvent(ev);
       document.dispatchEvent(new KeyboardEvent(type, ev));
+      const form = el.closest('form');
+      if (form) form.dispatchEvent(new KeyboardEvent(type, ev));
     }
-    try { el.closest('form')?.requestSubmit?.(); } catch { /* */ }
+    const form = el.closest('form');
+    let clicked = false;
+    if (form) {
+      try { form.requestSubmit?.(); clicked = true; } catch { /* */ }
+      const btn = [...form.querySelectorAll('button, input[type=submit], input[type=button]')]
+        .find(b => {
+          const cs = getComputedStyle(b);
+          if (cs.visibility === 'hidden' || cs.display === 'none') return false;
+          const r = b.getBoundingClientRect();
+          return r.width > 4 && r.height > 4;
+        });
+      if (btn) { try { btn.click(); clicked = true; } catch { /* */ } }
+    }
+    return clicked;
   }
 
-  function fill(text, submit = false) {
+  // Type one char at a time with variable delay + occasional typo + backspace
+  // so the input looks like a human typed it. Falls back to setValue if the
+  // answer is too long (would be too slow).
+  async function humanType(el, text) {
+    try { el.focus({ preventScroll: true }); } catch { el.focus(); }
+    const setter = nativeValueSetter(el);
+    const minMs = Number(prefs.humanMinMs) || 45;
+    const maxMs = Number(prefs.humanMaxMs) || 130;
+    const typoChance = Number(prefs.humanTypoChance) || 0;
+    const neighbours = 'qwertyuiopasdfghjklzxcvbnm';
+    let buf = '';
+    let aborted = false;
+    const abortedCheck = setInterval(() => {
+      if (state.filledRound !== state.question && state.filledRound != null) aborted = true;
+    }, 200);
+    try {
+      for (let i = 0; i < text.length; i++) {
+        if (aborted) break;
+        let ch = text[i];
+        // Inject a typo + correct it ~6% of the time.
+        if (typoChance > 0 && Math.random() < typoChance && /[a-z]/i.test(ch)) {
+          const wrong = neighbours[Math.floor(Math.random() * neighbours.length)];
+          buf += wrong;
+          if (setter) setter.call(el, buf); else el.value = buf;
+          el.dispatchEvent(new InputEvent('input', { inputType: 'insertText', data: wrong, bubbles: true }));
+          await sleep(minMs + Math.random() * (maxMs - minMs));
+          // backspace + retype
+          buf = buf.slice(0, -1);
+          if (setter) setter.call(el, buf); else el.value = buf;
+          el.dispatchEvent(new InputEvent('input', { inputType: 'deleteContentBackward', bubbles: true }));
+          await sleep(minMs + Math.random() * (maxMs - minMs));
+        }
+        buf += ch;
+        if (setter) setter.call(el, buf); else el.value = buf;
+        try {
+          el.dispatchEvent(new InputEvent('input', { inputType: 'insertText', data: ch, bubbles: true }));
+        } catch { el.dispatchEvent(new Event('input', { bubbles: true })); }
+        await sleep(minMs + Math.random() * (maxMs - minMs));
+      }
+    } finally { clearInterval(abortedCheck); }
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return el.value === text || buf === text;
+  }
+
+  // Top-level: pick the right fill strategy based on prefs.humanType.
+  async function fillText(el, text) {
+    if (prefs.humanType && text.length <= 24) return humanType(el, text);
+    return setValue(el, text);
+  }
+
+  async function fill(text, submit = false) {
     if (!text) return false;
     const cands = inputCandidates();
     if (!cands.length) { state.fillMisses++; log('fill failed · no input'); flash('no input'); return false; }
     for (const { el } of cands) {
-      if (setValue(el, text)) {
+      const ok = await fillText(el, text);
+      if (ok) {
         state.used.add(norm(text));
         state.globalAnswers.add(norm(text));
         state.fillHits++;
         state.filledRound = state.question;
-        log('filled: ' + text);
+        log('filled: ' + text + (prefs.humanType ? ' [human]' : ''));
         if (submit) {
           setTimeout(() => {
             if (state.submittedRound === state.question) return;
-            pressEnter(el);
+            const clicked = pressEnter(el);
             state.submittedRound = state.question;
-            log('submitted');
+            log(clicked ? 'submitted (button)' : 'submitted');
             render();
-          }, Math.max(50, Math.min(120, Number(prefs.sendDelay) || 900) / 8));
+          }, Math.max(80, Math.min(160, Number(prefs.sendDelay) || 900) / 6));
         }
         render();
         return true;
@@ -1605,7 +1707,6 @@
 
   function autoPlay() {
     if (!prefs.autofill || !state.question || !state.answers) {
-      // Still consider auto-asking even if autofill is off
       maybeAutoAsk();
       return;
     }
@@ -1620,28 +1721,30 @@
     if (!value) {
       const top = ranked().find(r => !r.used);
       if (!top) return;
-      if (!setValue(el, top.text)) return;
-      state.used.add(norm(top.text));
-      state.globalAnswers.add(norm(top.text));
-      state.filledRound = state.question;
-      log('auto-typed: ' + top.text);
-      render();
-      if (prefs.autoSend) {
-        setTimeout(() => {
-          if (state.submittedRound === state.question) return;
-          if (!el.value || el.value !== top.text) return;
-          pressEnter(el);
-          state.submittedRound = state.question;
-          log('auto-sent');
-          render();
-        }, Math.max(150, Number(prefs.sendDelay) || 900));
-      }
+      fillText(el, top.text).then(ok => {
+        if (!ok) return;
+        state.used.add(norm(top.text));
+        state.globalAnswers.add(norm(top.text));
+        state.filledRound = state.question;
+        log('auto-typed: ' + top.text);
+        render();
+        if (prefs.autoSend) {
+          setTimeout(() => {
+            if (state.submittedRound === state.question) return;
+            if (!el.value || el.value !== top.text) return;
+            const clicked = pressEnter(el);
+            state.submittedRound = state.question;
+            log(clicked ? 'auto-sent (button)' : 'auto-sent');
+            render();
+          }, Math.max(150, Number(prefs.sendDelay) || 900));
+        }
+      });
       return;
     }
     if (mine && prefs.autoSend) {
-      pressEnter(el);
+      const clicked = pressEnter(el);
       state.submittedRound = state.question;
-      log('auto-sent');
+      log(clicked ? 'auto-sent (button)' : 'auto-sent');
       render();
     }
     maybeAutoAsk();
@@ -1840,6 +1943,12 @@
         .row + .row { margin-top: 2px; }
         .row.used { opacity: .35; }
         .row.used .txt { text-decoration: line-through; }
+        .row.ai { border-left: 2px solid #f0b429; background: linear-gradient(90deg, #2a2210 0%, transparent 40%); }
+        .row.ai .badge-ai { display: inline-block; margin-left: 4px;
+                              padding: 1px 5px; font-size: 8.5px; letter-spacing: .04em;
+                              background: #f0b429; color: #1a1206; border-radius: 3px;
+                              font-weight: 700; vertical-align: 1px; }
+        .row.db .badge-ai { display: none; }
         .score { flex: 0 0 28px; text-align: center; font-size: 9px; font-weight: 700;
                  border-radius: 5px; padding: 2px 0; letter-spacing: .03em; }
         .txt { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1975,6 +2084,7 @@
             <span class="badge" id="badge">v${META_VERSION}</span>
             <button class="head-btn" id="refresh" title="Rebuild index (⌥R)">⟳</button>
             <button class="head-btn" id="aiNow"  title="Ask AI now">✨</button>
+            <button class="head-btn" id="gear"   title="Advanced">⚙</button>
             <button class="head-btn" id="min"    title="Minimise">▾</button>
           </header>
           <div class="tabs">
@@ -2040,6 +2150,11 @@
     root.getElementById('min').onclick = () => { prefs.open = false; savePrefs(); paint(); };
     root.getElementById('refresh').onclick = () => buildIndex(true);
     root.getElementById('aiNow').onclick = () => { maybeAI(true); flash('asking…'); };
+    root.getElementById('gear').onclick  = () => {
+      prefs.simpleMode = !prefs.simpleMode;
+      if (!prefs.simpleMode && prefs.tab === 'answers') prefs.tab = 'controls';
+      savePrefs(); flash(prefs.simpleMode ? 'simple' : 'advanced'); render();
+    };
 
     // Foot buttons (delegated)
     root.getElementById('foot').addEventListener('click', e => {
@@ -2328,7 +2443,39 @@
     else renderLog();
   }
 
-  function renderAnswers() {
+  function renderSimple() {
+  if (!state.question) {
+    bodyEl.innerHTML = '<div class="empty">Join or host a Puffer Party room.<br>Answers will appear here.</div>';
+    return;
+  }
+  if (!state.answers) {
+    if (state.matchKind.startsWith('ai')) {
+      bodyEl.innerHTML = '<div class="empty">Asking AI for answers…</div>';
+      return;
+    }
+    const armed = prefs.aiFallback && listAllPairs().length;
+    bodyEl.innerHTML = '<div class="empty">No answers for this category yet.'
+      + (armed ? '<br>Tap the ✨ button above to ask AI.' : '<br>Add a key in <b>Advanced → ⚙</b>.')
+      + '</div>'
+      + (armed ? '<div class="row2"><button class="btn primary" id="askNow">ask ai now</button></div>' : '');
+    return;
+  }
+  const rows = visibleRows().slice(0, 8);
+  if (!rows.length) {
+    bodyEl.innerHTML = '<div class="empty">Nothing valid left.<br>Tap ✨ above to ask AI again.</div>';
+    return;
+  }
+  bodyEl.innerHTML = rows.map(r => `
+    <div class="row${r.used ? ' used' : ''} ${r.source === 'ai' ? 'ai' : 'db'}" data-text="${esc(r.text)}">
+      <span class="score" style="background:${SCORE_COLOR[r.score] || '#666'}22;color:${SCORE_COLOR[r.score] || '#999'}">${r.score}</span>
+      <span class="txt">${esc(r.text)}${r.source === 'ai' ? ' <span class="badge-ai">AI</span>' : ''}</span>
+      <button class="btn sendbtn" data-send="${esc(r.text)}">⏎</button>
+    </div>`).join('');
+  // Delegate clicks via root so it survives re-renders.
+  // (handled by the existing 'row[data-text]' click delegation in bodyEl)
+}
+
+function renderAnswers() {
     if (!state.question) {
       bodyEl.innerHTML = '<div class="empty">Join or host a Puffer Party room.<br>Answers appear here automatically.</div>';
       return;
@@ -2356,9 +2503,9 @@
       return;
     }
     bodyEl.innerHTML = rows.map(r => `
-      <div class="row${r.used ? ' used' : ''}" data-text="${esc(r.text)}">
+      <div class="row${r.used ? ' used' : ''} ${r.source === 'ai' ? 'ai' : 'db'}" data-text="${esc(r.text)}">
         <span class="score" style="background:${SCORE_COLOR[r.score] || '#666'}22;color:${SCORE_COLOR[r.score] || '#999'}">${r.score}</span>
-        <span class="txt">${esc(r.text)}</span>
+        <span class="txt">${esc(r.text)}${r.source === 'ai' ? ' <span class="badge-ai">AI</span>' : ''}</span>
         <button class="btn sendbtn" data-send="${esc(r.text)}">⏎</button>
       </div>`).join('');
   }
