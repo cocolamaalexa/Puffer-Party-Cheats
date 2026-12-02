@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Puffer Party Cheat (Krillion)
-// @namespace    https://venice.ai/
-// @version      2.1.0
+// @namespace    https://github.com/cocolamaalexa/Puffer-Party-Cheats/blob/main/Hacks.user.js
+// @version      2.3.0
 // @description  Auto-fetches rare, valid answers for the live Puffer Party category, with multi-model consensus, constraint filtering, and cleaner controls.
 // @author cocolamaalexa
 // @match        https://krillion.io/*
@@ -1376,6 +1376,11 @@
 function maybeAI(force) {
 if (!state.question) return;
 if (!prefs.aiFallback || !listAllPairs().length) return;
+// Skip automatic AI when the DB already has answers for this category — the
+// index is curated and trusted, AI is only a last resort for true misses.
+// Manual triggers (button / ask-now) pass force=true and bypass this.
+const hasDb = !!(state.answers && state.answers.answers.some(a => !a.source || a.source === 'db'));
+if (!force && hasDb) return;
 const k = norm(state.question);
 const last = state.aiTried.get(k);
 const turbo = !!force || !!state._aiFailStreak.get(k);
@@ -1470,9 +1475,9 @@ setTimeout(() => maybeAI(true), 1500);
         source: row.source || 'db'
       });
     }
-    // AI answers rank slightly above DB answers at the same score so they
-    // don't get buried by the curated index when the model is current.
-    out.sort((a, b) => (b.source === 'ai' ? 1 : 0) - (a.source === 'ai' ? 1 : 0) ||
+    // DB answers come first when both exist — the curated index is trusted
+    // over model guesses, so AI rows only fill the gaps below.
+    out.sort((a, b) => (a.source === 'ai' ? 1 : 0) - (b.source === 'ai' ? 1 : 0) ||
                        b.score - a.score ||
                        a.text.localeCompare(b.text));
     return out;
@@ -1764,8 +1769,13 @@ setTimeout(() => maybeAI(true), 1500);
     const unused = state.answers.answers.filter(a => !state.used.has(norm(a.a))).length;
     const th = clamp(Number(prefs.lowThreshold) || 6, 1, 30);
     if (unused <= th) {
-      log('auto-asking AI · ' + unused + ' unused (<= ' + th + ')');
-      maybeAI(true);
+      const dbLeft = state.answers.answers.filter(a => !a.source || a.source === 'db').length;
+      if (dbLeft === 0) {
+        log('auto-asking AI · no DB answers left · ' + state.question);
+        maybeAI();
+      } else {
+        log('auto-skip AI · ' + dbLeft + ' DB answer(s) still present');
+      }
     }
   }
 
